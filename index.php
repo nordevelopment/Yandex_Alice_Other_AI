@@ -200,8 +200,18 @@ $responsePayload = [
     ],
 ];
 
+$isNewSession = !empty($input['session']['new']);
+$history = ConversationHistory::forSession($input['session'], $historyDirectory);
+if ($isNewSession && $history !== null) {
+    try {
+        $history->clear();
+    } catch (Throwable $e) {
+        error_log('Cannot clear conversation history: ' . $e->getMessage());
+    }
+}
+
 $originalUtterance = (string)($input['request']['original_utterance'] ?? '');
-if (!empty($input['session']['new'])) {
+if ($isNewSession) {
     $originalUtterance = (string)($input['request']['command'] ?? $originalUtterance);
 }
 $cleanedMessage = cleanRequest($originalUtterance);
@@ -209,7 +219,7 @@ $cleanedMessage = cleanRequest($originalUtterance);
 if ($cleanedMessage !== '') {
     $botReply = askAI(
         $cleanedMessage,
-        ConversationHistory::forSession($input['session'], $historyDirectory),
+        $history,
         $httpClient,
         $model,
         $maxTokens,
