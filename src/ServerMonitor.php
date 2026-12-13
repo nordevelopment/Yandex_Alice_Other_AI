@@ -8,11 +8,71 @@ final class ServerMonitor
 {
     private const PAGE_SIZE_KB = 4;
 
-    private const INTERPRETER_PATTERN = '/^(?:python(?:\d+(?:\.\d+)?)?|node|nodejs|php(?:\d+(?:\.\d+)?)?|ruby|perl|bash|sh|java)$/i';
+    private const INTERPRETER_PATTERN = '/^(?:python(?:\d+(?:\.\d+)?)?|node|nodejs|php(?:\d+(?:\.\d+)?)?|ruby|perl|bash|sh|zsh|java)$/i';
+
+    private const INLINE_CODE_FLAGS = ['-c', '-e', '--eval', '-r', '-E'];
+
+    private const GENERIC_SCRIPT_NAMES = [
+        'index',
+        'main',
+        'app',
+        'server',
+        'start',
+        'run',
+        'bot',
+        'worker',
+        'cli',
+        'manage',
+        'wsgi',
+        'asgi',
+        'entry',
+        'artisan',
+        'www',
+    ];
+
+    private const GENERIC_DIR_NAMES = [
+        'dist',
+        'build',
+        'src',
+        'lib',
+        'bin',
+        'app',
+        'public',
+        'current',
+        'release',
+        'releases',
+        'www',
+        'var',
+        'opt',
+        'srv',
+        'home',
+        'root',
+        'usr',
+        'local',
+        'node_modules',
+    ];
+
+    private const PROCESS_ALIASES = [
+        'mysqld'            => 'mysql',
+        'mariadbd'          => 'mysql',
+        'mariadb'           => 'mysql',
+        'postgres'          => 'postgresql',
+        'postmaster'        => 'postgresql',
+        'redis-server'      => 'redis',
+        'mongod'            => 'mongodb',
+        'apache2'           => 'apache',
+        'httpd'             => 'apache',
+        'dockerd'           => 'docker',
+        'containerd'        => 'docker',
+        'clickhouse-server' => 'clickhouse',
+        'supervisord'       => 'supervisor',
+        'nodejs'            => 'node',
+    ];
 
     private const STATUS_TRIGGERS = [
         'статус сервера',
         'состояние сервера',
+        'что с сервером',
         'инфо о сервере',
         'информация о сервере',
         'как там сервер',
@@ -21,15 +81,17 @@ final class ServerMonitor
     ];
 
     private const TOP_PROCESSES_TRIGGERS = [
-        'грузит сервер',
-        'нагрузка серверa',
+        'нагрузка сервера',
         'нагрузка системы',
+        'нагрузка на память',
+        'нагрузка процессора',
+        'нагрузка процессов',
         'нагружает сервер',
         'нагружает процессор',
+        'нагружает процессора',
         'нагружает память',
         'нагружает систему',
         'нагружает процессы',
-        'нагрузка процессов',
         'топ процессов',
         'какие процессы грузят',
     ];
@@ -175,7 +237,7 @@ final class ServerMonitor
         $byName = [];
 
         foreach ($snapshotEnd as $pid => $endInfo) {
-            $name = self::resolveProcessLabel($pid, $endInfo['name']);
+            $name = self::resolveProcessLabel($pid, $endInfo['name'], $snapshotEnd);
             if (!isset($byName[$name])) {
                 $byName[$name] = ['cpu' => 0.0, 'ramKb' => 0];
             }
@@ -218,7 +280,10 @@ final class ServerMonitor
                 $percent = (int)round($stats['cpu']);
                 $cpuParts[] = "{$name} — " . self::pluralizeRu($percent, 'процент', 'процента', 'процентов');
             }
-            $sections[] = 'По процессору больше всего грузят: ' . implode(', ', $cpuParts) . '.';
+            $cpuPrefix = count($topCpu) === 1
+                ? 'По процессору больше всего нагружает: '
+                : 'По процессору больше всего нагружают: ';
+            $sections[] = $cpuPrefix . implode(', ', $cpuParts) . '.';
         }
 
         if ($topRam !== []) {
@@ -226,7 +291,10 @@ final class ServerMonitor
             foreach ($topRam as $name => $stats) {
                 $ramParts[] = "{$name} — " . self::formatMemoryKb($stats['ramKb']);
             }
-            $sections[] = 'По памяти: ' . implode(', ', $ramParts) . '.';
+            $ramPrefix = count($topRam) === 1
+                ? 'Больше всего памяти занимает: '
+                : 'Больше всего памяти занимают: ';
+            $sections[] = $ramPrefix . implode(', ', $ramParts) . '.';
         }
 
         return implode(' ', $sections);
@@ -275,10 +343,10 @@ final class ServerMonitor
     }
 
     /**
-     * Снимает срез (имя процесса + utime + stime + RSS) по всем доступным PID в /proc.
+     * Снимает срез (имя процесса + ppid + utime + stime + RSS) по всем доступным PID в /proc.
      * RSS берётся напрямую из /proc/[pid]/stat (24-е поле), чтобы не делать лишних чтений /status.
      *
-     * @return array<int, array{name: string, jiffies: int, rssKb: int}>
+     * @return array<int, array{name: string, ppid: int, jiffies: int, rssKb: int}>
      */
     private static function readProcessCpuSnapshot(int $excludePid): array
     {
@@ -314,8 +382,8 @@ final class ServerMonitor
             $rest = trim(substr($stat, $closeParen + 1));
             $fields = explode(' ', $rest);
 
-            // Поля после ')': индекс 11 = utime (14-е поле), 12 = stime (15-е), 21 = rss в страницах (24-е)
-            if (!isset($fields[11], $fields[12])) {
+            // Поля после ')': 1 = ppid (4-е поле), 11 = utime (14-е), 12 = stime (15-е), 21 = rss в страницах (24-е)
+            if (!isset($fields[1], $fields[11], $fields[12])) {
                 continue;
             }
 
@@ -323,6 +391,7 @@ final class ServerMonitor
 
             $snapshot[$pid] = [
                 'name'    => $name,
+                'ppid'    => (int)$fields[1],
                 'jiffies' => (int)$fields[11] + (int)$fields[12],
                 'rssKb'   => $rssPages * self::PAGE_SIZE_KB,
             ];
@@ -332,46 +401,231 @@ final class ServerMonitor
     }
 
     /**
-     * Для интерпретаторов (python3, node, php и т.п.) уточняет имя скрипта из /proc/[pid]/cmdline,
-     * чтобы различать разные боты и воркеры.
+     * Возвращает понятное имя процесса для голосового ответа:
+     * - применяет читаемые алиасы (mysqld -> mysql, php-fpm8.3 -> php-fpm);
+     * - для интерпретаторов (python, node, php и т.п.) и обрезанных process.title (`node /var/www/t`)
+     *   извлекает чистое имя проекта/скрипта из /proc/[pid]/cmdline без путей;
+     * - игнорирует inline-код (-c, -e, -r), а дочерние воркеры Python multiprocessing
+     *   привязывает к родительскому процессу.
+     *
+     * @param array<int, array{name: string, ppid: int, jiffies: int, rssKb: int}> $snapshot
      */
-    private static function resolveProcessLabel(int $pid, string $comm): string
-    {
-        if (preg_match(self::INTERPRETER_PATTERN, $comm) !== 1) {
-            return $comm;
+    private static function resolveProcessLabel(
+        int $pid,
+        string $comm,
+        array $snapshot = [],
+        int $depth = 0
+    ): string {
+        $baseCommand = self::extractBaseCommand($comm);
+        $needsCmdline = preg_match(self::INTERPRETER_PATTERN, $baseCommand) === 1
+            || str_contains($comm, ' ')
+            || str_contains($comm, '/');
+
+        if (!$needsCmdline) {
+            return self::normalizeProcessName($comm);
         }
 
         $cmdline = self::readProcFile("/proc/{$pid}/cmdline");
         if ($cmdline === null || $cmdline === '') {
-            return $comm;
+            return self::normalizeProcessName($baseCommand);
         }
 
-        $args = array_values(array_filter(
-            explode("\0", $cmdline),
-            static fn(string $arg): bool => $arg !== ''
-        ));
+        return self::resolveLabelFromCmdline($pid, $baseCommand, $cmdline, $snapshot, $depth);
+    }
+
+    /**
+     * Извлекает понятное имя приложения из содержимого /proc/[pid]/cmdline.
+     *
+     * @param array<int, array{name: string, ppid: int, jiffies: int, rssKb: int}> $snapshot
+     */
+    public static function resolveLabelFromCmdline(
+        int $pid,
+        string $fallbackCommand,
+        string $cmdline,
+        array $snapshot = [],
+        int $depth = 0
+    ): string {
+        $args = self::parseCmdlineArgs($cmdline);
+        if ($args === []) {
+            return self::normalizeProcessName($fallbackCommand);
+        }
+
+        $cmd0 = self::extractBaseCommand($args[0]);
+        if (stripos($args[0], 'PM2') === 0) {
+            return 'pm2';
+        }
+
+        // Если это не интерпретатор (например, демон с перезаписанным argv[0]), возвращаем нормализованную команду
+        if (preg_match(self::INTERPRETER_PATTERN, $cmd0) !== 1) {
+            return self::normalizeProcessName($cmd0);
+        }
 
         $argCount = count($args);
         for ($i = 1; $i < $argCount; $i++) {
             $arg = $args[$i];
 
+            // Inline-код (`python -c "..."`, `node -e "..."`, `php -r "..."`) никогда не озвучиваем
+            if (in_array($arg, self::INLINE_CODE_FLAGS, true)) {
+                $inlineCode = $args[$i + 1] ?? '';
+                if ($depth < 2 && str_contains($inlineCode, 'multiprocessing')) {
+                    $ppid = $snapshot[$pid]['ppid'] ?? 0;
+                    if ($ppid > 1 && isset($snapshot[$ppid])) {
+                        return self::resolveProcessLabel($ppid, $snapshot[$ppid]['name'], $snapshot, $depth + 1);
+                    }
+                }
+                $i++;
+                continue;
+            }
+
             // Для `python -m module` или `java -jar app.jar` берём следующий аргумент
             if (($arg === '-m' || $arg === '-jar') && isset($args[$i + 1])) {
-                $target = basename($args[$i + 1]);
-                return $target !== '' ? $target : $comm;
+                $target = self::extractFriendlyScriptName($args[$i + 1]);
+                return $target !== null
+                    ? self::normalizeProcessName($target)
+                    : self::normalizeProcessName($cmd0);
             }
 
             if (str_starts_with($arg, '-')) {
                 continue;
             }
 
-            $script = basename($arg);
-            if ($script !== '' && $script !== '.' && $script !== '..') {
-                return $script;
+            $friendly = self::extractFriendlyScriptName($arg);
+            if ($friendly !== null) {
+                return self::normalizeProcessName($friendly);
             }
         }
 
-        return $comm;
+        return self::normalizeProcessName($cmd0);
+    }
+
+    /**
+     * Разбирает /proc/[pid]/cmdline на аргументы (учитывает перезаписанный process.title в argv[0]).
+     *
+     * @return list<string>
+     */
+    private static function parseCmdlineArgs(string $cmdline): array
+    {
+        $args = array_values(array_filter(
+            explode("\0", $cmdline),
+            static fn(string $arg): bool => trim($arg) !== ''
+        ));
+
+        if (count($args) === 1 && str_contains($args[0], ' ')) {
+            $split = preg_split('/\s+/', trim($args[0]));
+            if (is_array($split) && $split !== []) {
+                return $split;
+            }
+        }
+
+        return $args;
+    }
+
+    /**
+     * Берёт первое слово команды и отбрасывает путь (`/usr/bin/python3` -> `python3`, `node /var/www/t` -> `node`).
+     */
+    private static function extractBaseCommand(string $raw): string
+    {
+        $trimmed = trim($raw);
+        if ($trimmed === '') {
+            return '';
+        }
+
+        $firstToken = preg_split('/\s+/', $trimmed, 2)[0] ?? $trimmed;
+        $base = basename($firstToken);
+
+        return $base !== '' ? $base : $firstToken;
+    }
+
+    /**
+     * Из пути к скрипту или имени модуля извлекает короткое понятное имя без путей и расширений.
+     * Для типовых точек входа (`index.js`, `main.py`, `server.js`) берёт имя папки проекта.
+     */
+    private static function extractFriendlyScriptName(string $rawArg): ?string
+    {
+        $arg = trim($rawArg);
+        if ($arg === '' || preg_match('/[;()=]/', $arg) === 1) {
+            return null;
+        }
+
+        $normalizedPath = str_replace('\\', '/', $arg);
+        $segments = array_values(array_filter(
+            explode('/', $normalizedPath),
+            static fn(string $part): bool => $part !== '' && $part !== '.' && $part !== '..'
+        ));
+
+        if ($segments === []) {
+            return null;
+        }
+
+        $last = array_pop($segments);
+        $nameWithoutExt = (string)preg_replace('/\.(?:js|mjs|cjs|ts|py|php|rb|pl|sh|jar)$/i', '', $last);
+        $candidate = $nameWithoutExt !== '' ? $nameWithoutExt : $last;
+
+        if (!in_array(strtolower($candidate), self::GENERIC_SCRIPT_NAMES, true) && strlen($candidate) > 1) {
+            return $candidate;
+        }
+
+        // Ищем значимую родительскую папку проекта (пропуская dist, src, www, var и т.п.)
+        for ($i = count($segments) - 1; $i >= 0; $i--) {
+            $dir = $segments[$i];
+            if (!in_array(strtolower($dir), self::GENERIC_DIR_NAMES, true) && strlen($dir) > 1) {
+                return $dir;
+            }
+        }
+
+        return strlen($candidate) > 1 ? $candidate : null;
+    }
+
+    /**
+     * Приводит имя процесса к короткому и понятному виду для голосового ответа.
+     */
+    private static function normalizeProcessName(string $name): string
+    {
+        $clean = trim($name);
+        if ($clean === '') {
+            return 'процесс';
+        }
+
+        if (stripos($clean, 'PM2') === 0) {
+            return 'pm2';
+        }
+
+        // Убираем суффикс вида `: master process` у nginx / php-fpm
+        if (str_contains($clean, ':')) {
+            $clean = trim(explode(':', $clean, 2)[0]);
+        }
+
+        $lower = strtolower($clean);
+
+        if (isset(self::PROCESS_ALIASES[$lower])) {
+            return self::PROCESS_ALIASES[$lower];
+        }
+
+        if (preg_match('/^python(?:\d+(?:\.\d+)?)?$/', $lower) === 1) {
+            return 'python';
+        }
+
+        if (preg_match('/^php(?:\d+(?:\.\d+)?)?-fpm(?:\d+(?:\.\d+)?)?$/', $lower) === 1) {
+            return 'php-fpm';
+        }
+
+        if (preg_match('/^php\d+(?:\.\d+)?$/', $lower) === 1) {
+            return 'php';
+        }
+
+        if (str_starts_with($lower, 'containerd')) {
+            return 'docker';
+        }
+
+        // Защита от длинных/мусорных строк с кодом или параметрами
+        if (strlen($clean) > 32 || preg_match('/[;()=]/', $clean) === 1) {
+            $base = self::extractBaseCommand($clean);
+            if ($base !== '' && $base !== $clean) {
+                return self::normalizeProcessName($base);
+            }
+        }
+
+        return $clean;
     }
 
     /**
@@ -413,7 +667,11 @@ final class ServerMonitor
     private static function formatMemoryKb(int $kb): string
     {
         if ($kb >= 1024 * 1024) {
-            $gb = number_format($kb / 1024 / 1024, 1, ',', '');
+            $gbFloat = round($kb / 1024 / 1024, 1);
+            if (fmod($gbFloat, 1.0) === 0.0) {
+                return self::pluralizeRu((int)$gbFloat, 'гигабайт', 'гигабайта', 'гигабайт');
+            }
+            $gb = number_format($gbFloat, 1, ',', '');
             return "{$gb} гигабайта";
         }
 

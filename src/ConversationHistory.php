@@ -6,7 +6,7 @@ namespace App;
 
 final class ConversationHistory
 {
-    private const DEFAULT_MAX_PAIRS = 20;
+    private const DEFAULT_MAX_PAIRS = 24;
     private const SESSION_TTL_SECONDS = 86400;
     private const GC_INTERVAL_SECONDS = 3600;
 
