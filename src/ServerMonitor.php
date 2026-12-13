@@ -22,6 +22,8 @@ final class ServerMonitor
 
     private const TOP_PROCESSES_TRIGGERS = [
         'грузит сервер',
+        'нагрузка серверa',
+        'нагрузка системы',
         'нагружает сервер',
         'нагружает процессор',
         'нагружает память',
