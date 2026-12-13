@@ -157,6 +157,120 @@ function askAI(
     }
 }
 
+
+/**
+ * Склоняет русские существительные по числительному для естественного TTS.
+ */
+function pluralizeRu(int $number, string $one, string $few, string $many): string
+{
+    $n = abs($number) % 100;
+    if ($n >= 11 && $n <= 19) {
+        return "{$number} {$many}";
+    }
+
+    return match ($n % 10) {
+        1 => "{$number} {$one}",
+        2, 3, 4 => "{$number} {$few}",
+        default => "{$number} {$many}",
+    };
+}
+
+/**
+ * Проверяет, является ли фраза запросом состояния сервера.
+ */
+function isServerStatusCommand(string $text): bool
+{
+    $normalized = mb_strtolower(trim($text));
+    if ($normalized === '') {
+        return false;
+    }
+
+    $triggers = [
+        'статус сервера',
+        'состояние сервера',
+        'инфо о сервере',
+        'информация о сервере',
+        'как там сервер',
+        'проверь сервер',
+    ];
+
+    foreach ($triggers as $trigger) {
+        if (str_contains($normalized, $trigger)) {
+            return true;
+        }
+    }
+
+    return false;
+}
+
+/**
+ * Собирает краткую сводку о состоянии сервера для голосового ответа.
+ */
+function getServerStatusText(): string
+{
+    // 1. Аптайм системы (из /proc/uptime на Linux)
+    $uptimeText = 'неизвестен';
+    if (is_readable('/proc/uptime')) {
+        $uptimeRaw = file_get_contents('/proc/uptime');
+        if ($uptimeRaw !== false) {
+            $uptimeParts = explode(' ', trim($uptimeRaw));
+            $uptimeSeconds = (int)($uptimeParts[0] ?? 0);
+            $days = intdiv($uptimeSeconds, 86400);
+            $hours = intdiv($uptimeSeconds % 86400, 3600);
+            $minutes = intdiv($uptimeSeconds % 3600, 60);
+
+            $parts = [];
+            if ($days > 0) {
+                $parts[] = pluralizeRu($days, 'день', 'дня', 'дней');
+            }
+            if ($hours > 0) {
+                $parts[] = pluralizeRu($hours, 'час', 'часа', 'часов');
+            }
+            $parts[] = pluralizeRu($minutes, 'минута', 'минуты', 'минут');
+            $uptimeText = implode(' ', $parts);
+        }
+    }
+
+    // 2. Средняя нагрузка CPU за 1 минуту
+    $load = function_exists('sys_getloadavg') ? sys_getloadavg() : false;
+    $cpuLoad = is_array($load) && isset($load[0])
+        ? number_format((float)$load[0], 2, ',', '')
+        : 'неизвестна';
+
+    // 3. Оперативная память (из /proc/meminfo)
+    $ramText = '';
+    if (is_readable('/proc/meminfo')) {
+        $meminfo = file_get_contents('/proc/meminfo');
+        if ($meminfo !== false) {
+            preg_match('/MemTotal:\s+(\d+)/', $meminfo, $totalMatch);
+            preg_match('/MemAvailable:\s+(\d+)/', $meminfo, $availMatch);
+
+            if (isset($totalMatch[1], $availMatch[1])) {
+                $totalKb = (int)$totalMatch[1];
+                $availKb = (int)$availMatch[1];
+                $totalGb = number_format($totalKb / 1024 / 1024, 1, ',', '');
+                $usedGb = number_format(max(0, $totalKb - $availKb) / 1024 / 1024, 1, ',', '');
+                $ramText = " Память: занято {$usedGb} из {$totalGb} гигабайт.";
+            }
+        }
+    }
+
+    // 4. Свободное место на основном диске
+    $diskPath = DIRECTORY_SEPARATOR === '/' ? '/' : __DIR__;
+    $diskText = '';
+    if (is_dir($diskPath)) {
+        $freeDisk = disk_free_space($diskPath);
+        $totalDisk = disk_total_space($diskPath);
+        if ($freeDisk !== false && $totalDisk !== false) {
+            $freeGb = number_format($freeDisk / 1024 / 1024 / 1024, 1, ',', '');
+            $totalGb = number_format($totalDisk / 1024 / 1024 / 1024, 1, ',', '');
+            $diskText = " На диске свободно {$freeGb} из {$totalGb} гигабайт.";
+        }
+    }
+
+    return "Сервер в норме. Аптайм: {$uptimeText}. Нагрузка процессора: {$cpuLoad}.{$ramText}{$diskText}";
+}
+
 // Проверка HTTP-метода
 if ($_SERVER['REQUEST_METHOD'] !== 'POST') {
     http_response_code(405);
@@ -216,7 +330,12 @@ if ($isNewSession) {
 }
 $cleanedMessage = cleanRequest($originalUtterance);
 
-if ($cleanedMessage !== '') {
+if ($cleanedMessage !== '' && isServerStatusCommand($cleanedMessage)) {
+    // Команда статуса сервера срабатывает локально, без обращения к AI API
+    $statusReply = getServerStatusText();
+    $responsePayload['response']['text'] = $statusReply;
+    $responsePayload['response']['tts']  = $statusReply;
+} elseif ($cleanedMessage !== '') {
     $botReply = askAI(
         $cleanedMessage,
         $history,
