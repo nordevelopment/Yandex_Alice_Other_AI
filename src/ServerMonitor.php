@@ -80,16 +80,25 @@ final class ServerMonitor
         'проверь сервер',
     ];
 
+    private const RAM_PROCESSES_TRIGGERS = [
+        'нагрузка на память',
+        'нагружает память',  
+        'состояние памяти',
+        'потребление памяти',
+    ];
+
+    private const CPU_PROCESSES_TRIGGERS = [
+        'нагрузка процессора',
+        'нагрузка на процессор',
+        'нагружает процессор',
+        'нагружает процессора',
+    ];
+
     private const TOP_PROCESSES_TRIGGERS = [
         'нагрузка сервера',
         'нагрузка системы',
-        'нагрузка на память',
-        'нагрузка процессора',
         'нагрузка процессов',
         'нагружает сервер',
-        'нагружает процессор',
-        'нагружает процессора',
-        'нагружает память',
         'нагружает систему',
         'нагружает процессы',
         'топ процессов',
@@ -107,8 +116,16 @@ final class ServerMonitor
             return null;
         }
 
+        if (self::matchesAny($normalized, self::RAM_PROCESSES_TRIGGERS)) {
+            return self::getTopProcessesText(includeCpu: false, includeRam: true);
+        }
+
+        if (self::matchesAny($normalized, self::CPU_PROCESSES_TRIGGERS)) {
+            return self::getTopProcessesText(includeCpu: true, includeRam: false);
+        }
+
         if (self::matchesAny($normalized, self::TOP_PROCESSES_TRIGGERS)) {
-            return self::getTopProcessesText();
+            return self::getTopProcessesText(includeCpu: true, includeRam: true);
         }
 
         if (self::matchesAny($normalized, self::STATUS_TRIGGERS)) {
@@ -205,33 +222,48 @@ final class ServerMonitor
     }
 
     /**
-     * Определяет процессы с максимальной текущей нагрузкой CPU и потреблением RAM.
+     * Определяет процессы с максимальной текущей нагрузкой CPU и/или потреблением RAM.
      * Работает напрямую через /proc без вызова shell_exec/exec.
      */
-    public static function getTopProcessesText(int $limit = 3, int $sampleMs = 200): string
-    {
-        if (!is_dir('/proc') || !is_readable('/proc/stat')) {
+    public static function getTopProcessesText(
+        int $limit = 3,
+        int $sampleMs = 200,
+        bool $includeCpu = true,
+        bool $includeRam = true
+    ): string {
+        if (!is_dir('/proc') || ($includeCpu && !is_readable('/proc/stat'))) {
             return 'Не удалось получить список процессов на этом сервере.';
         }
 
         $selfPid = getmypid();
-        $totalStart = self::readTotalCpuJiffies();
-        $snapshotStart = self::readProcessCpuSnapshot($selfPid !== false ? $selfPid : -1);
+        $excludePid = $selfPid !== false ? $selfPid : -1;
+        $deltaTotal = 0;
+        $snapshotStart = [];
 
-        if ($totalStart === null || $snapshotStart === []) {
-            return 'Не удалось прочитать данные о процессах.';
+        if ($includeCpu) {
+            $totalStart = self::readTotalCpuJiffies();
+            $snapshotStart = self::readProcessCpuSnapshot($excludePid);
+
+            if ($totalStart === null || $snapshotStart === []) {
+                return 'Не удалось прочитать данные о процессах.';
+            }
+
+            usleep(max(50, $sampleMs) * 1000);
+
+            $totalEnd = self::readTotalCpuJiffies();
+            $snapshotEnd = self::readProcessCpuSnapshot($excludePid);
+
+            if ($totalEnd === null || $snapshotEnd === []) {
+                return 'Не удалось измерить текущую нагрузку процессов.';
+            }
+
+            $deltaTotal = $totalEnd - $totalStart;
+        } else {
+            $snapshotEnd = self::readProcessCpuSnapshot($excludePid);
+            if ($snapshotEnd === []) {
+                return 'Не удалось прочитать данные о процессах.';
+            }
         }
-
-        usleep(max(50, $sampleMs) * 1000);
-
-        $totalEnd = self::readTotalCpuJiffies();
-        $snapshotEnd = self::readProcessCpuSnapshot($selfPid !== false ? $selfPid : -1);
-
-        if ($totalEnd === null || $snapshotEnd === []) {
-            return 'Не удалось измерить текущую нагрузку процессов.';
-        }
-
-        $deltaTotal = $totalEnd - $totalStart;
 
         /** @var array<string, array{cpu: float, ramKb: int}> $byName */
         $byName = [];
@@ -242,59 +274,65 @@ final class ServerMonitor
                 $byName[$name] = ['cpu' => 0.0, 'ramKb' => 0];
             }
 
-            if ($deltaTotal > 0 && isset($snapshotStart[$pid])) {
+            if ($includeCpu && $deltaTotal > 0 && isset($snapshotStart[$pid])) {
                 $deltaProc = $endInfo['jiffies'] - $snapshotStart[$pid]['jiffies'];
                 if ($deltaProc > 0) {
                     $byName[$name]['cpu'] += ($deltaProc / $deltaTotal) * 100.0;
                 }
             }
 
-            if ($endInfo['rssKb'] > 0) {
+            if ($includeRam && $endInfo['rssKb'] > 0) {
                 $byName[$name]['ramKb'] += $endInfo['rssKb'];
             }
         }
 
-        // Топ по CPU (только процессы с заметной нагрузкой >= 1%)
-        $cpuList = array_filter(
-            $byName,
-            static fn(array $stats): bool => $stats['cpu'] >= 1.0
-        );
-        uasort($cpuList, static fn(array $a, array $b): int => $b['cpu'] <=> $a['cpu']);
-        $topCpu = array_slice($cpuList, 0, $limit, true);
-
-        // Топ по RAM
-        $ramList = array_filter(
-            $byName,
-            static fn(array $stats): bool => $stats['ramKb'] > 0
-        );
-        uasort($ramList, static fn(array $a, array $b): int => $b['ramKb'] <=> $a['ramKb']);
-        $topRam = array_slice($ramList, 0, $limit, true);
-
         $sections = [];
 
-        if ($topCpu === []) {
-            $sections[] = 'Сейчас процессор почти не нагружен.';
-        } else {
-            $cpuParts = [];
-            foreach ($topCpu as $name => $stats) {
-                $percent = (int)round($stats['cpu']);
-                $cpuParts[] = "{$name} — " . self::pluralizeRu($percent, 'процент', 'процента', 'процентов');
+        if ($includeCpu) {
+            // Топ по CPU (только процессы с заметной нагрузкой >= 1%)
+            $cpuList = array_filter(
+                $byName,
+                static fn(array $stats): bool => $stats['cpu'] >= 1.0
+            );
+            uasort($cpuList, static fn(array $a, array $b): int => $b['cpu'] <=> $a['cpu']);
+            $topCpu = array_slice($cpuList, 0, $limit, true);
+
+            if ($topCpu === []) {
+                $sections[] = 'Сейчас процессор почти не нагружен.';
+            } else {
+                $cpuParts = [];
+                foreach ($topCpu as $name => $stats) {
+                    $percent = (int)round($stats['cpu']);
+                    $cpuParts[] = "{$name} — " . self::pluralizeRu($percent, 'процент', 'процента', 'процентов');
+                }
+                $cpuPrefix = count($topCpu) === 1
+                    ? 'По процессору больше всего нагружает: '
+                    : 'По процессору больше всего нагружают: ';
+                $sections[] = $cpuPrefix . implode(', ', $cpuParts) . '.';
             }
-            $cpuPrefix = count($topCpu) === 1
-                ? 'По процессору больше всего нагружает: '
-                : 'По процессору больше всего нагружают: ';
-            $sections[] = $cpuPrefix . implode(', ', $cpuParts) . '.';
         }
 
-        if ($topRam !== []) {
-            $ramParts = [];
-            foreach ($topRam as $name => $stats) {
-                $ramParts[] = "{$name} — " . self::formatMemoryKb($stats['ramKb']);
+        if ($includeRam) {
+            // Топ по RAM
+            $ramList = array_filter(
+                $byName,
+                static fn(array $stats): bool => $stats['ramKb'] > 0
+            );
+            uasort($ramList, static fn(array $a, array $b): int => $b['ramKb'] <=> $a['ramKb']);
+            $topRam = array_slice($ramList, 0, $limit, true);
+
+            if ($topRam !== []) {
+                $ramParts = [];
+                foreach ($topRam as $name => $stats) {
+                    $ramParts[] = "{$name} — " . self::formatMemoryKb($stats['ramKb']);
+                }
+                $ramPrefix = count($topRam) === 1
+                    ? 'Больше всего памяти занимает: '
+                    : 'Больше всего памяти занимают: ';
+                $sections[] = $ramPrefix . implode(', ', $ramParts) . '.';
+            } elseif (!$includeCpu) {
+                $sections[] = 'Не удалось определить потребление памяти процессами.';
             }
-            $ramPrefix = count($topRam) === 1
-                ? 'Больше всего памяти занимает: '
-                : 'Больше всего памяти занимают: ';
-            $sections[] = $ramPrefix . implode(', ', $ramParts) . '.';
         }
 
         return implode(' ', $sections);
