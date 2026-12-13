@@ -6,6 +6,10 @@ namespace App;
 
 final class ServerMonitor
 {
+    private const PAGE_SIZE_KB = 4;
+
+    private const INTERPRETER_PATTERN = '/^(?:python(?:\d+(?:\.\d+)?)?|node|nodejs|php(?:\d+(?:\.\d+)?)?|ruby|perl|bash|sh|java)$/i';
+
     private const STATUS_TRIGGERS = [
         'статус сервера',
         'состояние сервера',
@@ -76,11 +80,20 @@ final class ServerMonitor
             $uptimeText = implode(' ', $parts);
         }
 
+        $warnings = [];
+
         // 2. Средняя нагрузка CPU за 1 минуту
         $load = function_exists('sys_getloadavg') ? sys_getloadavg() : false;
-        $cpuLoad = is_array($load) && isset($load[0])
-            ? number_format((float)$load[0], 2, ',', '')
-            : 'неизвестна';
+        $cpuLoad = 'неизвестна';
+        if (is_array($load) && isset($load[0])) {
+            $load1 = (float)$load[0];
+            $cpuLoad = number_format($load1, 2, ',', '');
+            $cores = self::readCpuCoreCount();
+            $cpuThreshold = $cores !== null ? max(2.0, $cores * 1.5) : 4.0;
+            if ($load1 >= $cpuThreshold) {
+                $warnings[] = 'высокая нагрузка на процессор';
+            }
+        }
 
         // 3. Оперативная память (из /proc/meminfo)
         $ramText = '';
@@ -92,9 +105,14 @@ final class ServerMonitor
             if (isset($totalMatch[1], $availMatch[1])) {
                 $totalKb = (int)$totalMatch[1];
                 $availKb = (int)$availMatch[1];
+                $usedKb = max(0, $totalKb - $availKb);
                 $totalGb = number_format($totalKb / 1024 / 1024, 1, ',', '');
-                $usedGb = number_format(max(0, $totalKb - $availKb) / 1024 / 1024, 1, ',', '');
+                $usedGb = number_format($usedKb / 1024 / 1024, 1, ',', '');
                 $ramText = " Память: занято {$usedGb} из {$totalGb} гигабайт.";
+
+                if ($totalKb > 0 && ($usedKb / $totalKb) >= 0.90) {
+                    $warnings[] = 'мало свободной оперативной памяти';
+                }
             }
         }
 
@@ -108,10 +126,18 @@ final class ServerMonitor
                 $freeGb = number_format($freeDisk / 1024 / 1024 / 1024, 1, ',', '');
                 $totalGb = number_format($totalDisk / 1024 / 1024 / 1024, 1, ',', '');
                 $diskText = " На диске свободно {$freeGb} из {$totalGb} гигабайт.";
+
+                if ($totalDisk > 0 && (($freeDisk / $totalDisk) <= 0.10 || $freeDisk < 1073741824)) {
+                    $warnings[] = 'мало свободного места на диске';
+                }
             }
         }
 
-        return "Сервер в норме. Аптайм: {$uptimeText}. Нагрузка процессора: {$cpuLoad}.{$ramText}{$diskText}";
+        $headline = $warnings === []
+            ? 'Сервер в норме.'
+            : 'Внимание: ' . implode(', ', $warnings) . '.';
+
+        return "{$headline} Аптайм: {$uptimeText}. Нагрузка процессора: {$cpuLoad}.{$ramText}{$diskText}";
     }
 
     /**
@@ -147,7 +173,7 @@ final class ServerMonitor
         $byName = [];
 
         foreach ($snapshotEnd as $pid => $endInfo) {
-            $name = $endInfo['name'];
+            $name = self::resolveProcessLabel($pid, $endInfo['name']);
             if (!isset($byName[$name])) {
                 $byName[$name] = ['cpu' => 0.0, 'ramKb' => 0];
             }
@@ -159,9 +185,8 @@ final class ServerMonitor
                 }
             }
 
-            $rssKb = self::readProcessRssKb($pid);
-            if ($rssKb > 0) {
-                $byName[$name]['ramKb'] += $rssKb;
+            if ($endInfo['rssKb'] > 0) {
+                $byName[$name]['ramKb'] += $endInfo['rssKb'];
             }
         }
 
@@ -248,9 +273,10 @@ final class ServerMonitor
     }
 
     /**
-     * Снимает срез (имя процесса + utime + stime) по всем доступным PID в /proc.
+     * Снимает срез (имя процесса + utime + stime + RSS) по всем доступным PID в /proc.
+     * RSS берётся напрямую из /proc/[pid]/stat (24-е поле), чтобы не делать лишних чтений /status.
      *
-     * @return array<int, array{name: string, jiffies: int}>
+     * @return array<int, array{name: string, jiffies: int, rssKb: int}>
      */
     private static function readProcessCpuSnapshot(int $excludePid): array
     {
@@ -286,14 +312,17 @@ final class ServerMonitor
             $rest = trim(substr($stat, $closeParen + 1));
             $fields = explode(' ', $rest);
 
-            // Поля после ')': индекс 11 = utime (14-е поле), индекс 12 = stime (15-е поле)
+            // Поля после ')': индекс 11 = utime (14-е поле), 12 = stime (15-е), 21 = rss в страницах (24-е)
             if (!isset($fields[11], $fields[12])) {
                 continue;
             }
 
+            $rssPages = isset($fields[21]) ? max(0, (int)$fields[21]) : 0;
+
             $snapshot[$pid] = [
                 'name'    => $name,
                 'jiffies' => (int)$fields[11] + (int)$fields[12],
+                'rssKb'   => $rssPages * self::PAGE_SIZE_KB,
             ];
         }
 
@@ -301,20 +330,60 @@ final class ServerMonitor
     }
 
     /**
-     * Читает резидентную память процесса (VmRSS) в килобайтах из /proc/[pid]/status.
+     * Для интерпретаторов (python3, node, php и т.п.) уточняет имя скрипта из /proc/[pid]/cmdline,
+     * чтобы различать разные боты и воркеры.
      */
-    private static function readProcessRssKb(int $pid): int
+    private static function resolveProcessLabel(int $pid, string $comm): string
     {
-        $status = self::readProcFile("/proc/{$pid}/status");
-        if ($status === null) {
-            return 0;
+        if (preg_match(self::INTERPRETER_PATTERN, $comm) !== 1) {
+            return $comm;
         }
 
-        if (preg_match('/^VmRSS:\s+(\d+)\s+kB/m', $status, $match) === 1) {
-            return (int)$match[1];
+        $cmdline = self::readProcFile("/proc/{$pid}/cmdline");
+        if ($cmdline === null || $cmdline === '') {
+            return $comm;
         }
 
-        return 0;
+        $args = array_values(array_filter(
+            explode("\0", $cmdline),
+            static fn(string $arg): bool => $arg !== ''
+        ));
+
+        $argCount = count($args);
+        for ($i = 1; $i < $argCount; $i++) {
+            $arg = $args[$i];
+
+            // Для `python -m module` или `java -jar app.jar` берём следующий аргумент
+            if (($arg === '-m' || $arg === '-jar') && isset($args[$i + 1])) {
+                $target = basename($args[$i + 1]);
+                return $target !== '' ? $target : $comm;
+            }
+
+            if (str_starts_with($arg, '-')) {
+                continue;
+            }
+
+            $script = basename($arg);
+            if ($script !== '' && $script !== '.' && $script !== '..') {
+                return $script;
+            }
+        }
+
+        return $comm;
+    }
+
+    /**
+     * Подсчитывает количество логических ядер CPU из /proc/cpuinfo.
+     */
+    private static function readCpuCoreCount(): ?int
+    {
+        $cpuinfo = self::readProcFile('/proc/cpuinfo');
+        if ($cpuinfo === null) {
+            return null;
+        }
+
+        $count = preg_match_all('/^processor\s*:/m', $cpuinfo);
+        return $count > 0 ? $count : null;
     }
 
     /**
