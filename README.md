@@ -145,3 +145,9 @@ SYSTEM_PROMPT="Ты голосовой ИИ-помощник, работаешь
 ## 📄 Лицензия
 
 MIT License — используйте, меняйте и дорабатывайте свободно!
+
+### Что я создаю (NorDev)
+- **Telegram-боты и мини-приложения (с поддержкой ИИ и платежей):** [norayr.dev/bots](https://norayr.dev/bots#pricing) · [Telegram Mini Apps](https://norayr.dev/bots/mini-apps#pricing)
+- **ИИ-ассистенты для сайтов и CRM (с контролем доступа RBAC и отсутствием «галлюцинаций»):** [ИИ-ассистент для сайта](https://norayr.dev/ai/website-assistant#pricing) · [ИИ в CRM](https://norayr.dev/ai/crm)
+- **Кастомные CRM-системы (LanorCRM, без платы за каждого пользователя):** [norayr.dev/crm](https://norayr.dev/crm#pricing) · [Демо-версия](https://crmdemo.norayr.dev/)
+
