@@ -166,9 +166,12 @@ class HttpClient
      * - 'headers' (array<string, string>): Дополнительные заголовки
      * - 'json' (mixed): Данные для сериализации в JSON
      * - 'body' (string): Сырое тело запроса
+     * - 'multipart' (array<string, string|\CURLStringFile|\CURLFile>): Поля multipart/form-data
      * - 'query' (array<string, mixed>): Query-параметры в URL
      * - 'timeout' (int): Таймаут ожидания запроса (в сек)
      * - 'connect_timeout' (int): Таймаут соединения (в сек)
+     * - 'timeout_ms' (int): Таймаут запроса в миллисекундах
+     * - 'connect_timeout_ms' (int): Таймаут соединения в миллисекундах
      *
      * @param array<string, mixed> $options
      * @throws HttpException При ошибке cURL или сетевого сбоя
@@ -200,6 +203,13 @@ class HttpClient
                 CURLOPT_CUSTOMREQUEST  => $normalizedMethod,
             ];
 
+            if (isset($options['timeout_ms'])) {
+                $curlOptions[CURLOPT_TIMEOUT_MS] = (int)$options['timeout_ms'];
+            }
+            if (isset($options['connect_timeout_ms'])) {
+                $curlOptions[CURLOPT_CONNECTTIMEOUT_MS] = (int)$options['connect_timeout_ms'];
+            }
+
             if ($this->proxy !== null) {
                 $curlOptions[CURLOPT_PROXY] = $this->proxy;
             }
@@ -211,6 +221,8 @@ class HttpClient
                 );
                 $headers['Content-Type'] = 'application/json';
                 $curlOptions[CURLOPT_POSTFIELDS] = $jsonPayload;
+            } elseif (array_key_exists('multipart', $options)) {
+                $curlOptions[CURLOPT_POSTFIELDS] = $options['multipart'];
             } elseif (array_key_exists('body', $options)) {
                 $curlOptions[CURLOPT_POSTFIELDS] = (string)$options['body'];
             }
